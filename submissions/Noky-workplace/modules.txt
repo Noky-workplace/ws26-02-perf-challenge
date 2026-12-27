@@ -1,0 +1,3 @@
+pytorch/2.6-cu124
+gcc/13
+cuda/12.4
