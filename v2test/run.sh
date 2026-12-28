@@ -8,9 +8,7 @@ S=submissions/Noky-workplace
 nvidia-smi --query-gpu=name,uuid,pcie.link.gen.max,pcie.link.width.current --format=csv,noheader
 module purge; for m in $(cat $S/modules.txt); do module load "$m"; done
 (cd $S && bash build.sh) || { echo "BUILD FAILED"; exit 1; }
-python3 v2test/sweep.py $S/solution.py 2>&1 | tail -40
-[ -f best.txt ] || exit 1
-export LF_CFG=$(cat best.txt)
+python3 v2test/big.py $S/solution.py
 python3 eval.py --solution $S/solution.py --suite public --trials 5 --skip-build 2>&1 | grep -E 'PASS|FAIL|SCORE'
 python3 v2test/stress.py x 45
 python3 v2test/fuzz.py make

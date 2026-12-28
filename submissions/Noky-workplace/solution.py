@@ -11,12 +11,7 @@ _lib.lf_solve.argtypes = [_ptr] * 4 + [_int] * 5 + [_dbl, _int, _ptr, _ptr]
 _lib.lf_solve.restype = _int
 _lib.lf_error.restype = ctypes.c_char_p
 _lib.lf_alloc.argtypes, _lib.lf_alloc.restype = [ctypes.c_size_t], _ptr
-_lib.lf_link.restype = _dbl
 _lib.lf_free.argtypes, _lib.lf_free.restype = [_ptr], None
-
-if os.environ.get("LF_CFG"):  # for tests only: diffusion, rows, packing, attention layout, upload group, band
-    _d, _r, _p, _s, _g, _b = map(int, os.environ["LF_CFG"].split(","))
-    _lib.lf_tune(_d, _r, 0, _p, _s, _g, _b)
 
 _THREADS = min(4, len(os.sched_getaffinity(0)))
 _KEEP = 256 << 20  # keep at most this many bytes of unused output buffers
