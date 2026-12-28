@@ -13,6 +13,10 @@ _lib.lf_error.restype = ctypes.c_char_p
 _lib.lf_alloc.argtypes, _lib.lf_alloc.restype = [ctypes.c_size_t], _ptr
 _lib.lf_free.argtypes, _lib.lf_free.restype = [_ptr], None
 
+if os.environ.get("LF_CFG"):  # for tests only: diffusion version, attention rows, packed transfers
+    _d, _r, _p = map(int, os.environ["LF_CFG"].split(","))
+    _lib.lf_tune(_d, _r, 0, _p)
+
 _THREADS = min(4, len(os.sched_getaffinity(0)))
 _KEEP = 256 << 20  # keep at most this many bytes of unused output buffers
 _free = {}         # size -> list of unused pinned buffers
