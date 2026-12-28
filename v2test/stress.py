@@ -17,7 +17,7 @@ while time.time() < end:
     if hot: c[:, 0] = (c[:, 0] - 1) % H
     P, M = r.normal(0, r.choice([0.3, 1, 4]), (N, D)), r.normal(0, 0.5, (D, D))
     g = r.uniform(-1, 1, (H, W)) * r.choice([0.5, 1.5, 1.9999999, 3, 500]); dt = float(r.choice([0, 0.05, 0.25]))
-    cfg = (int(r.choice([8, 26, 28, 46, 48, 58, 66, 68])), int(r.choice([256, 1024, 4096])), 0, int(r.integers(-1, 4)), int(r.integers(0, 5)), 1, band)
+    cfg = (int(r.choice([8, 26, 28, 46, 48, 56, 66])), int(r.choice([256, 1024, 4096])), 0, int(r.integers(-1, 4)), 3, int(r.integers(0, 9)), band)
     sol._lib.lf_tune(*cfg)
     e = err(sol.solve(P, M, g, c, steps, dt), ref(P, M, g, c, steps, dt)); worst = max(worst, e); n += 1
     if not e <= 1: bad += 1; print("  WRONG", (N, D, H, W, steps, dt), cfg, e)

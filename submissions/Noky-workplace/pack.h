@@ -6,3 +6,5 @@ static constexpr double IN_ONE = 1073741824.0, OUT_ONE = 536870912.0;  // 2^30, 
 
 bool pack_host(const double* v, int* q, int n);
 void unpack_host(const int* q, double* v, int n);
+double copy_norm(const double* from, double* to, int rows, int D);
+double gram_norm(const double* M, int D);

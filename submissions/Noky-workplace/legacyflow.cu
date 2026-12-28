@@ -84,6 +84,22 @@ __global__ void exp_total(double* __restrict__ S, const double* __restrict__ mx,
     if (t == 0) total[r] = part[0];
 }
 
+// The same, but added to the totals so far. No shift.
+__global__ void exp_total_add(double* __restrict__ S, double* __restrict__ total, int nk) {
+    __shared__ double part[256];
+    int r = blockIdx.x, t = threadIdx.x;
+    double* s = S + (i64)r * nk;
+    double sum = 0;
+    for (int j = t; j < nk; j += 256) { double e = exp(s[j]); s[j] = e; sum += e; }
+    part[t] = sum;
+    __syncthreads();
+    for (int h = 128; h > 0; h >>= 1) {
+        if (t < h) part[t] += part[t + h];
+        __syncthreads();
+    }
+    if (t == 0) total[r] += part[0];
+}
+
 __global__ void row_energy2(const double* __restrict__ U, const double* __restrict__ total, double* __restrict__ E,
                             int rows, int D, int rs, int ds) {
     int r = blockIdx.x * blockDim.x + threadIdx.x;
@@ -225,84 +241,88 @@ __global__ void tile_kernel(const double* __restrict__ src, double* __restrict__
         if (y >= T && y < SY - T && y0 + y < hi) dst[(i64)wrap(y0 + y, H) * W + x0 + x] = r[y * SX + x];
 }
 
-// The fast version. The grid stays in FP64. During one pass a tile keeps the FP64 start value u0 and
-// only the change since then, v = u - u0, in FP32:
+// react32 for |u| <= WARM. Above 2 the values are large, so FP32 tanh and sin are accurate enough.
+const double WARM = 4.0;
+__device__ __forceinline__ float react_warm(float u) {
+    return fabsf(u) <= 2.0f ? react32(u) : fmaf(-0.1f, tanhf(u), 0.05f * sinf(u));
+}
+
+// The grid stays in FP64. During one pass a tile keeps its start values u0 and only the change since
+// then, v = u - u0, in FP32:
 //     v' = v + dt * (0.2 * (lap(u0) + lap(v)) + react(u0 + v))
-// v is small, so its rounding is small too. lap(u0) is computed once in FP64.
-// Tiles with |u| > 2 or |lap(u0)| > 6 take the slower branch, which is FP64 apart from react32.
-// Both branches use one shared buffer, updated in place: all threads compute, wait, then write.
+// v is small compared with u0, so its rounding is small too. lap(u0) is computed once in FP64.
+// Tiles with a value above WARM do the same steps in FP64 instead.
 template <int T, int SX, int SY, int THR>
 __global__ void delta_kernel(const double* __restrict__ src, double* __restrict__ dst, int H, int W, double dt,
                              int lo, int hi, int allow32) {
-    const int R = THR / SX, C = SY / R, BX_ = SX - 2 * T, BY_ = SY - 2 * T;
-    __shared__ double a[SY * SX];
-    float* v = (float*)a;
+    const int R = THR / SX, C = SY / R, CELLS = SX * SY, BX_ = SX - 2 * T, BY_ = SY - 2 * T;
+    __shared__ double a[2 * CELLS];          // two FP64 grids, or four FP32 grids
+    float* f = (float*)a;
+    const float *c0 = f + 2 * CELLS, *uf = f + 3 * CELLS;
     const int x = threadIdx.x % SX, ty = threadIdx.x / SX;
     const int x0 = blockIdx.x * BX_ - T, y0 = lo + blockIdx.y * BY_ - T;
     const int gx = wrap(x0 + x, W);
-    double u0[C];
-    float l0[C];
-    bool hot = !allow32;
-    for (int i = 0; i < C; ++i) {
-        int y = ty + i * R;
-        u0[i] = src[(i64)wrap(y0 + y, H) * W + gx];
-        a[y * SX + x] = u0[i];
-        hot |= !(fabs(u0[i]) <= 2.0);
+    int hot = !allow32;
+    for (int y = ty; y < SY; y += R) {
+        double u = src[(i64)wrap(y0 + y, H) * W + gx];
+        a[y * SX + x] = u;
+        hot |= !(fabs(u) <= WARM);
     }
-    __syncthreads();
-    for (int i = 0; i < C; ++i) {
-        int y = ty + i * R, k = y * SX + x;
-        l0[i] = 0;
-        if (x < 1 || x >= SX - 1 || y < 1 || y >= SY - 1) continue;
-        double l = a[k - 1] + a[k + 1] + a[k - SX] + a[k + SX] - 4.0 * u0[i];
-        hot |= !(fabs(l) <= 6.0);
-        l0[i] = (float)l;
-    }
+    const bool outside = x < T || x >= SX - T || x0 + x >= W;
     if (__syncthreads_or(hot)) {
         const double cu = 1.0 - 0.8 * dt, cn = 0.2 * dt;
-        double n[C];
-        for (int i = 0; i < C; ++i) n[i] = u0[i];
         for (int s = 1; s <= T; ++s) {
+            const double* p = a + ((s - 1) & 1) * CELLS;
+            double* q = a + (s & 1) * CELLS;
             if (x >= s && x < SX - s)
-                for (int i = 0; i < C; ++i) {
-                    int y = ty + i * R, k = y * SX + x;
+                for (int y = ty; y < SY; y += R) {
                     if (y < s || y >= SY - s) continue;
-                    double u = n[i], sum = a[k - 1] + a[k + 1] + a[k - SX] + a[k + SX];
+                    int k = y * SX + x;
+                    double u = p[k], sum = p[k - 1] + p[k + 1] + p[k - SX] + p[k + SX];
                     double r = fabs(u) <= 2.0 ? (double)react32((float)u) : -0.1 * tanh(u) + 0.05 * sin(u);
-                    n[i] = fma(cu, u, fma(cn, sum, dt * r));
+                    q[k] = fma(cu, u, fma(cn, sum, dt * r));
                 }
             __syncthreads();
-            if (s < T)
-                for (int i = 0; i < C; ++i) a[(ty + i * R) * SX + x] = n[i];
-            __syncthreads();
         }
-        for (int i = 0; i < C; ++i) u0[i] = n[i];
-    } else {
-        const float dtf = (float)dt, cn = (float)(0.2 * dt), cv = (float)(1.0 - 0.8 * dt);
-        float n[C], c0[C], uf[C];
-        for (int i = 0; i < C; ++i) { n[i] = 0; c0[i] = cn * l0[i]; uf[i] = (float)u0[i]; }
-        for (int i = 0; i < C; ++i) v[(ty + i * R) * SX + x] = 0;
+        if (outside) return;
+        const double* p = a + (T & 1) * CELLS;
+        for (int y = ty; y < SY; y += R)
+            if (y >= T && y < SY - T && y0 + y < hi) dst[(i64)wrap(y0 + y, H) * W + x0 + x] = p[y * SX + x];
+        return;
+    }
+    const float dtf = (float)dt, cn = (float)(0.2 * dt), cv = (float)(1.0 - 0.8 * dt);
+    float low[C];                            // u0 - (float)u0
+    for (int y = ty, i = 0; y < SY; y += R, ++i) {
+        int k = y * SX + x;
+        double u = a[k], l = 0;
+        if (x >= 1 && x < SX - 1 && y >= 1 && y < SY - 1) l = a[k - 1] + a[k + 1] + a[k - SX] + a[k + SX] - 4.0 * u;
+        float h = (float)u;
+        low[i] = (float)(u - (double)h);
+        f[3 * CELLS + k] = h;
+        f[2 * CELLS + k] = cn * (float)l;
+    }
+    __syncthreads();
+    for (int y = ty; y < SY; y += R) f[y * SX + x] = 0;
+    __syncthreads();
+    for (int s = 1; s <= T; ++s) {
+        const float* p = f + ((s - 1) & 1) * CELLS;
+        float* q = f + (s & 1) * CELLS;
+        if (x >= s && x < SX - s)
+            for (int y = ty; y < SY; y += R) {
+                if (y < s || y >= SY - s) continue;
+                int k = y * SX + x;
+                float v = p[k], sum = (p[k - 1] + p[k + 1]) + (p[k - SX] + p[k + SX]);
+                q[k] = fmaf(cv, v, fmaf(cn, sum, fmaf(dtf, react_warm(uf[k] + v), c0[k])));
+            }
         __syncthreads();
-        for (int s = 1; s <= T; ++s) {
-            if (x >= s && x < SX - s)
-                for (int i = 0; i < C; ++i) {
-                    int y = ty + i * R, k = y * SX + x;
-                    if (y < s || y >= SY - s) continue;
-                    float sum = (v[k - 1] + v[k + 1]) + (v[k - SX] + v[k + SX]);
-                    n[i] = fmaf(cv, n[i], fmaf(cn, sum, fmaf(dtf, react32(uf[i] + n[i]), c0[i])));
-                }
-            __syncthreads();
-            if (s < T)
-                for (int i = 0; i < C; ++i) v[(ty + i * R) * SX + x] = n[i];
-            __syncthreads();
+    }
+    if (outside) return;
+    const float* p = f + (T & 1) * CELLS;
+    for (int y = ty, i = 0; y < SY; y += R, ++i)
+        if (y >= T && y < SY - T && y0 + y < hi) {
+            int k = y * SX + x;
+            dst[(i64)wrap(y0 + y, H) * W + x0 + x] = (double)uf[k] + ((double)low[i] + (double)p[k]);
         }
-        for (int i = 0; i < C; ++i) u0[i] += (double)n[i];
-    }
-    if (x < T || x >= SX - T || x0 + x >= W) return;
-    for (int i = 0; i < C; ++i) {
-        int y = ty + i * R;
-        if (y >= T && y < SY - T && y0 + y < hi) dst[(i64)wrap(y0 + y, H) * W + x0 + x] = u0[i];
-    }
 }
 
 // One step straight from GPU memory, for comparison.
@@ -447,6 +467,63 @@ static int attention(int N, int D) {
     return 0;
 }
 
+// All pairs of queries [q0, q0 + nq) and keys [k0, k0 + nk): add to the weighted sums and totals.
+static int pairs(int D, int q0, int nq, int k0, int nk, double scale) {
+    if (!nq || !nk) return 0;
+    double one = 1.0, zero = 0.0, *P = dP.d() + (i64)k0 * D, *S = dS.d();
+    BL(cublasDgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, nk, nq, D, &scale, P, D, dQ.d() + (i64)q0 * D, D, &zero, S, nk));
+    exp_total_add<<<nq, 256, 0, s_main>>>(S, dTot.d() + q0, nk);
+    BL(cublasDgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, D, nq, nk, &one, P, D, S, nk, &one, dU.d() + (i64)q0 * D, D));
+    return 0;
+}
+
+// Send the small inputs and do attention at the same time. P is cut into parts. When a part has arrived,
+// the GPU does every new pair of particles that is now possible: all queries so far with the new keys,
+// then the new queries with the older keys.
+// This needs |score| < 600 so that exp() is safe. |score| <= |M| * max|p|^2 / sqrt(D), which is checked
+// while copying. |M| is at most the Frobenius norm of M, or the square root of that of M M^T, which is
+// a much closer limit but takes longer. If it fails, everything is redone by attention().
+static int send_and_attend(const double* P, const double* M, const i64* coords, int N, int D) {
+    const size_t bP = (size_t)N * D * 8, bM = (size_t)D * D * 8, bC = (size_t)N * 16;
+    char* h = (char*)h_small.p;
+    const int parts = std::max(1, std::min(g_group, N / 512));
+    const int size = (N + parts - 1) / parts;
+    bool stream = !g_prof && g_group > 0;
+    memcpy(h + bP, M, bM); memcpy(h + bP + bM, coords, bC);
+    CU(cudaMemcpyAsync(dM.p, h + bP, bM, cudaMemcpyHostToDevice, s_main));
+    double m2 = 0, p2 = 0, scale = 1.0 / sqrt((double)D), one = 1.0, zero = 0.0;
+    for (int i = 0; i < D * D; ++i) m2 += M[i] * M[i];
+    double most = sqrt(m2);   // an upper limit for |M|
+    bool sharp = false;
+    if (stream) {
+        if (dQ.need(bP) || dE.need((size_t)N * 8) || dS.need((size_t)N * size * 8) || dU.need(bP) || dTot.need((size_t)N * 8)) return -1;
+        CU(cudaMemsetAsync(dU.p, 0, bP, s_main));
+        CU(cudaMemsetAsync(dTot.p, 0, (size_t)N * 8, s_main));
+    }
+    for (int k0 = 0; k0 < N; k0 += size) {
+        const int nk = std::min(size, N - k0);
+        const size_t at = (size_t)k0 * D * 8, len = (size_t)nk * D * 8;
+        p2 = std::max(p2, copy_norm(P + (i64)k0 * D, (double*)(h + at), nk, D));
+        CU(cudaMemcpyAsync((char*)dP.p + at, h + at, len, cudaMemcpyHostToDevice, s_up));
+        cudaEvent_t e;
+        CU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        CU(cudaEventRecord(e, s_up));
+        CU(cudaStreamWaitEvent(s_main, e, 0));
+        CU(cudaEventDestroy(e));
+        if (stream && !sharp && !(most * p2 * scale < 600.0)) { most = sqrt(gram_norm((double*)(h + bP), D)); sharp = true; }
+        if (!(most * p2 * scale < 600.0)) stream = false;
+        if (!stream) continue;
+        BL(cublasDgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, D, nk, D, &one, dM.d(), D, dP.d() + (i64)k0 * D, D, &zero, dQ.d() + (i64)k0 * D, D));
+        if (pairs(D, 0, k0 + nk, k0, nk, scale) || pairs(D, k0, nk, 0, k0, scale)) return -1;
+    }
+    CU(cudaMemcpyAsync(dC.p, h + bP + bM, bC, cudaMemcpyHostToDevice, s_main));
+    if (g_prof) return 0;
+    if (!stream) return attention(N, D);
+    row_energy2<<<blocks(N, 256), 256, 0, s_main>>>(dU.d(), dTot.d(), dE.d(), N, D, D, 1);
+    CU(cudaGetLastError());
+    return 0;
+}
+
 template <int T> static void pass(int& cur, int H, int W, double dt) {
     steps_kernel<T><<<dim3(blocks(W, BX), blocks(H, BY)), THREADS, 0, s_main>>>(dG[cur].d(), dG[1 - cur].d(), H, W, dt);
     cur = 1 - cur;
@@ -495,9 +572,9 @@ static std::vector<int> pass_sizes(int steps) {
 static void pass_rows(int t, int from, int H, int W, double dt, int lo, int hi) {
     if (g_diff / 10 == 2) return delta_pass<64, 48, 512>(t, from, H, W, dt, lo, hi);
     if (g_diff / 10 == 3) return delta_pass<64, 48, 256>(t, from, H, W, dt, lo, hi);
-    if (g_diff / 10 == 4) return delta_pass<128, 48, 512>(t, from, H, W, dt, lo, hi);
-    if (g_diff / 10 == 5) return delta_pass<64, 64, 512>(t, from, H, W, dt, lo, hi);
-    if (g_diff / 10 == 6) return delta_pass<96, 64, 768>(t, from, H, W, dt, lo, hi);
+    if (g_diff / 10 == 4) return delta_pass<64, 48, 1024>(t, from, H, W, dt, lo, hi);
+    if (g_diff / 10 == 5) return delta_pass<64, 48, 768>(t, from, H, W, dt, lo, hi);
+    if (g_diff / 10 == 6) return delta_pass<32, 64, 512>(t, from, H, W, dt, lo, hi);
     if (t == 6) tile_rows<6, 64, 48, 512>(from, H, W, dt, lo, hi);
     if (t == 4) tile_rows<4, 64, 48, 512>(from, H, W, dt, lo, hi);
     if (t == 2) tile_rows<2, 64, 36, 256>(from, H, W, dt, lo, hi);
@@ -589,6 +666,7 @@ static int download_packed(const double* g, double* out, i64 n, int threads) {
 static inline void spin() { __asm__ __volatile__("pause"); }
 
 struct Pipe {
+    const double *P, *M; const i64* coords;
     const double *grid; double *out; int N, D, H, W, steps, threads, mode; double dt;
     i64 cells; int chunks;
     std::vector<int> start, passes;           // first row of each band, steps of each pass
@@ -650,7 +728,7 @@ static int send_back(Pipe& p, int from, i64 lo, i64 hi, bool all) {
 
 // Thread 0: attention, then every band as soon as its rows have arrived.
 static int drive(Pipe& p) {
-    if (attention(p.N, p.D)) return -1;
+    if (send_and_attend(p.P, p.M, p.coords, p.N, p.D)) return -1;
     const int K = (int)p.start.size() - 1;
     int c0 = 0, last = p.passes.size() & 1;
     cudaEvent_t up;
@@ -700,11 +778,11 @@ static void receive(Pipe& p) {
 }
 
 // Returns 1 if the grid is not suitable, so the plain version should be used.
-static int pipeline(const double* grid, double* out, int N, int D, int H, int W, int steps, double dt, int threads, int mode) {
+static int pipeline(const double* P, const double* M, const i64* coords, const double* grid, double* out, int N, int D, int H, int W, int steps, double dt, int threads, int mode) {
     const int band = g_band, first = 2 * steps + 64;
     if (!band || g_prof || !steps || W < 2 || H < first + band || steps * fabs(dt) > 16.0) return 1;
     Pipe p;
-    p.grid = grid; p.out = out; p.N = N; p.D = D; p.H = H; p.W = W; p.steps = steps; p.dt = dt; p.threads = threads; p.mode = mode;
+    p.P = P; p.M = M; p.coords = coords; p.grid = grid; p.out = out; p.N = N; p.D = D; p.H = H; p.W = W; p.steps = steps; p.dt = dt; p.threads = threads; p.mode = mode;
     p.cells = (i64)H * W; p.chunks = (int)((p.cells + CHN - 1) / CHN);
     p.start.push_back(0);
     for (int r = std::max(first, band); r + band / 2 < H; r += band) p.start.push_back(r);
@@ -771,7 +849,6 @@ extern "C" int lf_solve(const double* P, const double* M, const double* grid, co
     size_t bP = (size_t)N * D * 8, bM = (size_t)D * D * 8, bC = (size_t)N * 16, bG = (size_t)H * W * 8;
     if (h_small.need(bP + bM + bC) || h_grid.need(bG) || dP.need(bP) || dM.need(bM) || dC.need(bC) ||
         dG[0].need(bG) || dG[1].need(bG)) return -1;
-    char* h = (char*)h_small.p;
     int bad = 0, dev = 0;
     CU(cudaGetDevice(&dev));
     const size_t CH = (size_t)CHN * 8;
@@ -783,11 +860,7 @@ extern "C" int lf_solve(const double* P, const double* M, const double* grid, co
         if (h_pack.need(cells * 4) || dPack.need(cells * 4) || h_raw.need(nc) || dRaw.need(nc)) return -1;
     }
     if (cells >= 65536 && g_band && !g_prof) {
-        memcpy(h, P, bP); memcpy(h + bP, M, bM); memcpy(h + bP + bM, coords, bC);
-        CU(cudaMemcpyAsync(dP.p, h, bP, cudaMemcpyHostToDevice, s_main));
-        CU(cudaMemcpyAsync(dM.p, h + bP, bM, cudaMemcpyHostToDevice, s_main));
-        CU(cudaMemcpyAsync(dC.p, h + bP + bM, bC, cudaMemcpyHostToDevice, s_main));
-        int r = pipeline(grid, out_grid, N, D, H, W, steps, dt, threads, mode);
+        int r = pipeline(P, M, coords, grid, out_grid, N, D, H, W, steps, dt, threads, mode);
         if (r < 0) { cudaDeviceSynchronize(); return -1; }
         if (r == 0) {
             CU(cudaMemcpyAsync(out_energy, dE.p, (size_t)N * 8, cudaMemcpyDeviceToHost, s_main));
@@ -802,11 +875,7 @@ extern "C" int lf_solve(const double* P, const double* M, const double* grid, co
 #pragma omp parallel num_threads(threads) reduction(| : bad)
     {
         if (omp_get_thread_num() == 0) {
-            memcpy(h, P, bP); memcpy(h + bP, M, bM); memcpy(h + bP + bM, coords, bC);
-            bad |= cudaMemcpyAsync(dP.p, h, bP, cudaMemcpyHostToDevice, s_main) != cudaSuccess;
-            bad |= cudaMemcpyAsync(dM.p, h + bP, bM, cudaMemcpyHostToDevice, s_main) != cudaSuccess;
-            bad |= cudaMemcpyAsync(dC.p, h + bP + bM, bC, cudaMemcpyHostToDevice, s_main) != cudaSuccess;
-            if (!g_prof) bad |= attention(N, D) != 0;
+            bad |= send_and_attend(P, M, coords, N, D) != 0;
         } else {
             bad |= cudaSetDevice(dev) != cudaSuccess;
         }
@@ -814,7 +883,7 @@ extern "C" int lf_solve(const double* P, const double* M, const double* grid, co
             int g;
 #pragma omp atomic capture
             g = next++;
-            int c0 = g * g_group, c1 = std::min(chunks, c0 + g_group);
+            int c0 = g, c1 = std::min(chunks, c0 + 1);
             if (c0 >= chunks) break;
             size_t off = (size_t)c0 * CH, len = std::min((size_t)c1 * CH, bG) - off;
             if (!packed) {

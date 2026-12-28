@@ -11,7 +11,7 @@ module purge; for m in $(cat $S/modules.txt); do module load "$m"; done
 python3 v2test/sweep.py $S/solution.py 2>&1 | tail -40
 [ -f best.txt ] || exit 1
 export LF_CFG=$(cat best.txt)
-python3 eval.py --solution $S/solution.py --suite public --trials 5 --skip-build 2>&1 | grep -E 'PASS|FAIL|SCORE|Trial'
+python3 eval.py --solution $S/solution.py --suite public --trials 5 --skip-build 2>&1 | grep -E 'PASS|FAIL|SCORE'
 python3 v2test/stress.py x 45
 python3 v2test/fuzz.py make
 mkdir -p t/new; cp $S/*.* t/new/; timeout 90 python3 v2test/fuzz.py new 2>&1 | tail -5
