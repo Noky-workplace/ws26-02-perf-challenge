@@ -11,14 +11,14 @@ cases = [CaseSpec("attention", 10240, 64, 512, 512, 20, 0.05, 1),
          CaseSpec("diffusion", 1024, 64, 2048, 2048, 160, 0.05, 2),
          CaseSpec("hotspot", 8192, 64, 1024, 1024, 160, 0.05, 3, collision_mode="hotspot")]
 data = [[generate_inputs(c, 100 + t) for t in range(2)] for c in cases]
-lib.lf_tune(0, 1024, 0, 0, 0, 1)
+lib.lf_tune(0, 1024, 0, 0, 0, 1, 0)
 want = [solve(*d[0]) for d in data]
 print(f"link {lib.lf_link():.1f} GB/s")
-KEYS = ["diff", "rows", "pack", "sum", "group"]
+KEYS = ["diff", "rows", "pack", "sum", "group", "band"]
 
 def run(cfg, trials=6):
-    diff, rows, pack, total, group = cfg
-    lib.lf_tune(diff, rows, 0, pack, total, group)
+    diff, rows, pack, total, group, band = cfg
+    lib.lf_tune(diff, rows, 0, pack, total, group, band)
     med = []
     for c, d, w in zip(cases, data, want):
         ms = []
@@ -31,10 +31,10 @@ def run(cfg, trials=6):
     print(" ".join(f"{k}={v:<4d}" for k, v in zip(KEYS, cfg)) + "| " + " ".join(f"{m:6.2f}" for m in med) + f" | {sum(med):6.2f}", flush=True)
     return sum(med)
 
-best = (8, 4096, 3, 0, 1)
-print(" " * 48 + "| attn   diffu  hotsp  | total")
+best = (8, 4096, 3, 1, 1, 0)
+print(" " * 58 + "| attn   diffu  hotsp  | total")
 score = run(best)
-for key, values in [(3, (1, 2)), (1, (1024, 2048)), (0, (9, 10, 11, 12, 13)), (4, (4, 8, 16)), (2, (0, 1, 2))]:
+for key, values in [(3, (3, 4)), (5, (144, 288, 432, 576)), (2, (0, 1, 2)), (1, (2048, 8192))]:
     base = best
     for v in values:
         cfg = base[:key] + (v,) + base[key + 1:]
@@ -45,7 +45,7 @@ print("BEST", best, f"{score:.2f} ms")
 Path("best.txt").write_text(",".join(map(str, best)))
 print("Time of each part in ms, one after another:")
 print("            up  setup scores    exp    sum energy  diffu   down")
-lib.lf_tune(best[0], best[1], 1, *best[2:])
+lib.lf_tune(best[0], best[1], 1, *best[2:])  # the timed run does not overlap anything
 t = (ctypes.c_double * 8)()
 for c, d in zip(cases, data):
     solve(*d[0]); lib.lf_times(t)
