@@ -225,6 +225,86 @@ __global__ void tile_kernel(const double* __restrict__ src, double* __restrict__
         if (y >= T && y < SY - T && y0 + y < hi) dst[(i64)wrap(y0 + y, H) * W + x0 + x] = r[y * SX + x];
 }
 
+// The fast version. The grid stays in FP64. During one pass a tile keeps the FP64 start value u0 and
+// only the change since then, v = u - u0, in FP32:
+//     v' = v + dt * (0.2 * (lap(u0) + lap(v)) + react(u0 + v))
+// v is small, so its rounding is small too. lap(u0) is computed once in FP64.
+// Tiles with |u| > 2 or |lap(u0)| > 6 take the slower branch, which is FP64 apart from react32.
+// Both branches use one shared buffer, updated in place: all threads compute, wait, then write.
+template <int T, int SX, int SY, int THR>
+__global__ void delta_kernel(const double* __restrict__ src, double* __restrict__ dst, int H, int W, double dt,
+                             int lo, int hi, int allow32) {
+    const int R = THR / SX, C = SY / R, BX_ = SX - 2 * T, BY_ = SY - 2 * T;
+    __shared__ double a[SY * SX];
+    float* v = (float*)a;
+    const int x = threadIdx.x % SX, ty = threadIdx.x / SX;
+    const int x0 = blockIdx.x * BX_ - T, y0 = lo + blockIdx.y * BY_ - T;
+    const int gx = wrap(x0 + x, W);
+    double u0[C];
+    float l0[C];
+    bool hot = !allow32;
+    for (int i = 0; i < C; ++i) {
+        int y = ty + i * R;
+        u0[i] = src[(i64)wrap(y0 + y, H) * W + gx];
+        a[y * SX + x] = u0[i];
+        hot |= !(fabs(u0[i]) <= 2.0);
+    }
+    __syncthreads();
+    for (int i = 0; i < C; ++i) {
+        int y = ty + i * R, k = y * SX + x;
+        l0[i] = 0;
+        if (x < 1 || x >= SX - 1 || y < 1 || y >= SY - 1) continue;
+        double l = a[k - 1] + a[k + 1] + a[k - SX] + a[k + SX] - 4.0 * u0[i];
+        hot |= !(fabs(l) <= 6.0);
+        l0[i] = (float)l;
+    }
+    if (__syncthreads_or(hot)) {
+        const double cu = 1.0 - 0.8 * dt, cn = 0.2 * dt;
+        double n[C];
+        for (int i = 0; i < C; ++i) n[i] = u0[i];
+        for (int s = 1; s <= T; ++s) {
+            if (x >= s && x < SX - s)
+                for (int i = 0; i < C; ++i) {
+                    int y = ty + i * R, k = y * SX + x;
+                    if (y < s || y >= SY - s) continue;
+                    double u = n[i], sum = a[k - 1] + a[k + 1] + a[k - SX] + a[k + SX];
+                    double r = fabs(u) <= 2.0 ? (double)react32((float)u) : -0.1 * tanh(u) + 0.05 * sin(u);
+                    n[i] = fma(cu, u, fma(cn, sum, dt * r));
+                }
+            __syncthreads();
+            if (s < T)
+                for (int i = 0; i < C; ++i) a[(ty + i * R) * SX + x] = n[i];
+            __syncthreads();
+        }
+        for (int i = 0; i < C; ++i) u0[i] = n[i];
+    } else {
+        const float dtf = (float)dt, cn = (float)(0.2 * dt), cv = (float)(1.0 - 0.8 * dt);
+        float n[C], c0[C], uf[C];
+        for (int i = 0; i < C; ++i) { n[i] = 0; c0[i] = cn * l0[i]; uf[i] = (float)u0[i]; }
+        for (int i = 0; i < C; ++i) v[(ty + i * R) * SX + x] = 0;
+        __syncthreads();
+        for (int s = 1; s <= T; ++s) {
+            if (x >= s && x < SX - s)
+                for (int i = 0; i < C; ++i) {
+                    int y = ty + i * R, k = y * SX + x;
+                    if (y < s || y >= SY - s) continue;
+                    float sum = (v[k - 1] + v[k + 1]) + (v[k - SX] + v[k + SX]);
+                    n[i] = fmaf(cv, n[i], fmaf(cn, sum, fmaf(dtf, react32(uf[i] + n[i]), c0[i])));
+                }
+            __syncthreads();
+            if (s < T)
+                for (int i = 0; i < C; ++i) v[(ty + i * R) * SX + x] = n[i];
+            __syncthreads();
+        }
+        for (int i = 0; i < C; ++i) u0[i] += (double)n[i];
+    }
+    if (x < T || x >= SX - T || x0 + x >= W) return;
+    for (int i = 0; i < C; ++i) {
+        int y = ty + i * R;
+        if (y >= T && y < SY - T && y0 + y < hi) dst[(i64)wrap(y0 + y, H) * W + x0 + x] = u0[i];
+    }
+}
+
 // One step straight from GPU memory, for comparison.
 __global__ void direct_kernel(const double* __restrict__ src, double* __restrict__ dst, int H, int W, double dt) {
     int c = blockIdx.x * 128 + threadIdx.x, r = blockIdx.y;
@@ -381,8 +461,43 @@ template <int T, int SX, int SY, int THR> static void tile(int& cur, int H, int 
     cur = 1 - cur;
 }
 
-// One pass of t steps (6, 4, 2 or 1) over a range of rows.
+template <int T, int SX, int SY, int THR> static void delta_rows(int from, int H, int W, double dt, int lo, int hi) {
+    if (hi <= lo) return;
+    int allow32 = fabs(dt) <= 0.1;
+    delta_kernel<T, SX, SY, THR><<<dim3(blocks(W, SX - 2 * T), blocks(hi - lo, SY - 2 * T)), THR, 0, s_main>>>(dG[from].d(), dG[1 - from].d(), H, W, dt, lo, hi, allow32);
+}
+template <int SX, int SY, int THR> static void delta_pass(int t, int from, int H, int W, double dt, int lo, int hi) {
+    if (t == 1) delta_rows<1, SX, SY, THR>(from, H, W, dt, lo, hi);
+    if (t == 2) delta_rows<2, SX, SY, THR>(from, H, W, dt, lo, hi);
+    if (t == 3) delta_rows<3, SX, SY, THR>(from, H, W, dt, lo, hi);
+    if (t == 4) delta_rows<4, SX, SY, THR>(from, H, W, dt, lo, hi);
+    if (t == 5) delta_rows<5, SX, SY, THR>(from, H, W, dt, lo, hi);
+    if (t == 6) delta_rows<6, SX, SY, THR>(from, H, W, dt, lo, hi);
+    if (t == 7) delta_rows<7, SX, SY, THR>(from, H, W, dt, lo, hi);
+    if (t == 8) delta_rows<8, SX, SY, THR>(from, H, W, dt, lo, hi);
+}
+
+// Steps per pass, smallest first (see pipeline).
+static std::vector<int> pass_sizes(int steps) {
+    std::vector<int> p;
+    if (g_diff >= 20) {
+        int most = g_diff % 10;
+        if (steps % most) p.push_back(steps % most);
+        for (int k = steps / most; k; --k) p.push_back(most);
+        return p;
+    }
+    for (int s = steps; s;) { int t = s >= 6 ? 6 : s >= 4 ? 4 : s >= 2 ? 2 : 1; p.push_back(t); s -= t; }
+    std::reverse(p.begin(), p.end());
+    return p;
+}
+
+// One pass of t steps over a range of rows. g_diff = 10 * tile shape + most steps per pass.
 static void pass_rows(int t, int from, int H, int W, double dt, int lo, int hi) {
+    if (g_diff / 10 == 2) return delta_pass<64, 48, 512>(t, from, H, W, dt, lo, hi);
+    if (g_diff / 10 == 3) return delta_pass<64, 48, 256>(t, from, H, W, dt, lo, hi);
+    if (g_diff / 10 == 4) return delta_pass<128, 48, 512>(t, from, H, W, dt, lo, hi);
+    if (g_diff / 10 == 5) return delta_pass<64, 64, 512>(t, from, H, W, dt, lo, hi);
+    if (g_diff / 10 == 6) return delta_pass<96, 64, 768>(t, from, H, W, dt, lo, hi);
     if (t == 6) tile_rows<6, 64, 48, 512>(from, H, W, dt, lo, hi);
     if (t == 4) tile_rows<4, 64, 48, 512>(from, H, W, dt, lo, hi);
     if (t == 2) tile_rows<2, 64, 36, 256>(from, H, W, dt, lo, hi);
@@ -392,6 +507,10 @@ static void pass_rows(int t, int from, int H, int W, double dt, int lo, int hi) 
 // Do all steps with version g_diff. FP32 reaction only when its total error stays far below 1e-6.
 static void diffuse(int& cur, int H, int W, int steps, double dt) {
     int v = steps * fabs(dt) <= 16.0 ? g_diff : 0;
+    if (v >= 20) {
+        for (int t : pass_sizes(steps)) { pass_rows(t, cur, H, W, dt, 0, H); cur = 1 - cur; }
+        return;
+    }
     if (v == 1)
         for (; steps; --steps) {
             direct_kernel<<<dim3(blocks(W, 128), H), 128, 0, s_main>>>(dG[cur].d(), dG[1 - cur].d(), H, W, dt);
@@ -591,10 +710,9 @@ static int pipeline(const double* grid, double* out, int N, int D, int H, int W,
     for (int r = std::max(first, band); r + band / 2 < H; r += band) p.start.push_back(r);
     p.start.push_back(H);
     const int K = (int)p.start.size() - 1;
-    for (int s = steps; s;) { int t = s >= 6 ? 6 : s >= 4 ? 4 : s >= 2 ? 2 : 1; p.passes.push_back(t); s -= t; }
     // Smallest passes first. Band b reads t rows below its range, and the band before it has already
     // written its next pass there. That is only safe if the next pass is not shorter than this one.
-    std::reverse(p.passes.begin(), p.passes.end());
+    p.passes = pass_sizes(steps);
     p.left = std::vector<std::atomic<int>>(K);
     for (auto& x : p.left) x = 0;
     p.band_of.resize(p.chunks);

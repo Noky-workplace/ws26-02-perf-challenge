@@ -31,10 +31,10 @@ def run(cfg, trials=6):
     print(" ".join(f"{k}={v:<4d}" for k, v in zip(KEYS, cfg)) + "| " + " ".join(f"{m:6.2f}" for m in med) + f" | {sum(med):6.2f}", flush=True)
     return sum(med)
 
-best = (8, 4096, 3, 1, 1, 0)
+best = (8, 4096, 3, 3, 1, 576)
 print(" " * 58 + "| attn   diffu  hotsp  | total")
 score = run(best)
-for key, values in [(3, (3, 4)), (5, (144, 288, 432, 576)), (2, (0, 1, 2)), (1, (2048, 8192))]:
+for key, values in [(0, (26, 28, 36, 46, 48, 56, 58, 66, 68)), (5, (384, 768)), (2, (1,))]:
     base = best
     for v in values:
         cfg = base[:key] + (v,) + base[key + 1:]
