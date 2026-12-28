@@ -5,11 +5,13 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <omp.h>
-#include <immintrin.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+
+#include "pack.h"
 
 typedef long long i64;
 static char g_err[256];
@@ -198,9 +200,6 @@ __global__ void direct_kernel(const double* __restrict__ src, double* __restrict
 // Grid values are sent as 32-bit fixed point in chunks of CHN values. Rounding changes a value by at
 // most 2^-31 on the way in (|u| < 2) and 2^-30 on the way out (|u| < 4). A chunk with a larger value
 // is sent as plain FP64 instead.
-const int CHN = 32768;
-const double IN_MAX = 2.0, OUT_MAX = 4.0, IN_ONE = 1073741824.0, OUT_ONE = 536870912.0;  // 2^30, 2^29
-
 __global__ void unpack(const int* __restrict__ q, const int* __restrict__ raw, double* __restrict__ g, i64 n) {
     i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n && !raw[i / CHN]) g[i] = q[i] * (1.0 / IN_ONE);
@@ -327,34 +326,6 @@ static void diffuse(int& cur, int H, int W, int steps, double dt) {
 
 extern "C" void lf_tune(int diff, int rows, int prof, int packed) { g_diff = diff; ROWS = rows; g_prof = prof; g_pack = packed; }
 extern "C" void lf_times(double* out) { for (int i = 0; i < 8; ++i) { out[i] = g_ms[i]; g_ms[i] = 0; } }
-// Returns false if some value does not fit, so the chunk must be sent as FP64.
-__attribute__((target("avx2"))) static bool pack_host(const double* v, int* q, int n) {
-    const __m256d one = _mm256_set1_pd(IN_ONE), top = _mm256_set1_pd(IN_MAX - 1e-6), sign = _mm256_set1_pd(-0.0);
-    __m256d big = _mm256_setzero_pd();
-    int i = 0;
-    for (; i + 4 <= n; i += 4) {
-        __m256d x = _mm256_loadu_pd(v + i);
-        big = _mm256_or_pd(big, _mm256_cmp_pd(_mm256_andnot_pd(sign, x), top, _CMP_NLT_UQ));
-        _mm_storeu_si128((__m128i*)(q + i), _mm256_cvtpd_epi32(_mm256_mul_pd(x, one)));
-    }
-    bool ok = _mm256_movemask_pd(big) == 0;
-    for (; i < n; ++i) {
-        if (!(fabs(v[i]) < IN_MAX - 1e-6)) return false;
-        q[i] = (int)rint(v[i] * IN_ONE);
-    }
-    return ok;
-}
-
-__attribute__((target("avx2"))) static void unpack_host(const int* q, double* v, int n) {
-    const __m256d unit = _mm256_set1_pd(1.0 / OUT_ONE);
-    int i = 0;
-    if (((size_t)v & 31) == 0)
-        for (; i + 4 <= n; i += 4)
-            _mm256_stream_pd(v + i, _mm256_mul_pd(_mm256_cvtepi32_pd(_mm_loadu_si128((const __m128i*)(q + i))), unit));
-    for (; i < n; ++i) v[i] = q[i] * (1.0 / OUT_ONE);
-    _mm_sfence();
-}
-
 // Send the grid back packed, and let the CPU threads unpack each group as soon as it arrives.
 static int download_packed(const double* g, double* out, i64 n, int threads) {
     int chunks = (int)((n + CHN - 1) / CHN), bad = 0, next = 0;

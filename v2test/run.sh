@@ -7,7 +7,7 @@ mkdir -p "$LF"; trap 'rm -r "$LF"' EXIT
 S=submissions/Noky-workplace
 nvidia-smi --query-gpu=name,uuid,pcie.link.gen.max,pcie.link.width.current --format=csv,noheader
 module purge; for m in $(cat $S/modules.txt); do module load "$m"; done
-(cd $S && bash build.sh) || exit 1
+(cd $S && bash build.sh) || { echo "BUILD FAILED"; exit 1; }
 python3 v2test/sweep.py $S/solution.py 2>&1 | tail -40
 [ -f best.txt ] || exit 1
 export LF_CFG=$(cat best.txt)
