@@ -11,11 +11,14 @@ cases = [CaseSpec("attention", 10240, 64, 512, 512, 20, 0.05, 1),
          CaseSpec("diffusion", 1024, 64, 2048, 2048, 160, 0.05, 2),
          CaseSpec("hotspot", 8192, 64, 1024, 1024, 160, 0.05, 3, collision_mode="hotspot")]
 data = [[generate_inputs(c, 100 + t) for t in range(2)] for c in cases]
-lib.lf_tune(0, 1024, 0, 0)
+lib.lf_tune(0, 1024, 0, 0, 0, 1)
 want = [solve(*d[0]) for d in data]
+print(f"link {lib.lf_link():.1f} GB/s")
+KEYS = ["diff", "rows", "pack", "sum", "group"]
 
-def run(diff, rows, pack, trials=6):
-    lib.lf_tune(diff, rows, 0, pack)
+def run(cfg, trials=6):
+    diff, rows, pack, total, group = cfg
+    lib.lf_tune(diff, rows, 0, pack, total, group)
     med = []
     for c, d, w in zip(cases, data, want):
         ms = []
@@ -23,21 +26,26 @@ def run(diff, rows, pack, trials=6):
             x = [a.copy() if isinstance(a, np.ndarray) else a for a in d[t % 2]]
             t0 = time.perf_counter(); r = solve(*x); dt = (time.perf_counter() - t0) * 1000
             if t >= 0: ms.append(dt)
-            if t == 0 and not check_accuracy(*r, *w)[0]: print("  WRONG ANSWER", c.name, diff, rows, pack)
+            if t == 0 and not check_accuracy(*r, *w)[0]: print("  WRONG ANSWER", c.name, cfg)
         med.append(statistics.median(ms))
-    print(f"diff={diff} rows={rows:5d} pack={pack} | " + " ".join(f"{m:6.2f}" for m in med) + f" | {sum(med):6.2f}", flush=True)
+    print(" ".join(f"{k}={v:<4d}" for k, v in zip(KEYS, cfg)) + "| " + " ".join(f"{m:6.2f}" for m in med) + f" | {sum(med):6.2f}", flush=True)
     return sum(med)
 
-print("                        | attn   diffu  hotsp  | total")
-best = min((run(0, 1024, p), p) for p in (0, 1))[1]
-diff = min((run(v, 1024, best), v) for v in range(1, 9))[1]
-rows = min((run(diff, r, best), r) for r in (256, 512, 1024, 2048, 4096))[1]
-run(diff, rows, 1 - best)
-print("BEST", diff, rows, best)
-Path("best.txt").write_text(f"{diff},{rows},{best}")
+best = (8, 4096, 3, 0, 1)
+print(" " * 48 + "| attn   diffu  hotsp  | total")
+score = run(best)
+for key, values in [(3, (1, 2)), (1, (1024, 2048)), (0, (9, 10, 11, 12, 13)), (4, (4, 8, 16)), (2, (0, 1, 2))]:
+    base = best
+    for v in values:
+        cfg = base[:key] + (v,) + base[key + 1:]
+        got = run(cfg)
+        if got < score:
+            score, best = got, cfg
+print("BEST", best, f"{score:.2f} ms")
+Path("best.txt").write_text(",".join(map(str, best)))
 print("Time of each part in ms, one after another:")
 print("            up  setup scores    exp    sum energy  diffu   down")
-lib.lf_tune(diff, rows, 1, best)
+lib.lf_tune(best[0], best[1], 1, *best[2:])
 t = (ctypes.c_double * 8)()
 for c, d in zip(cases, data):
     solve(*d[0]); lib.lf_times(t)

@@ -29,6 +29,14 @@ __global__ void add_ones(const double* __restrict__ P, double* __restrict__ P1, 
     P1[i] = d < D ? P[(i64)n * D + d] : 1.0;
 }
 
+// The same matrix stored the other way round: one column per feature.
+__global__ void add_ones_t(const double* __restrict__ P, double* __restrict__ P1, int N, int D) {
+    i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (i64)N * (D + 1)) return;
+    int d = (int)(i / N), n = (int)(i % N);
+    P1[i] = d < D ? P[(i64)n * D + d] : 1.0;
+}
+
 __global__ void row_norm2(const double* __restrict__ X, double* __restrict__ out, int N, int D) {
     int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= N) return;
@@ -38,11 +46,11 @@ __global__ void row_norm2(const double* __restrict__ X, double* __restrict__ out
 }
 
 // Largest score of each query. Only needed when exp(score) could overflow.
-__global__ void row_max(const double* __restrict__ S, double* __restrict__ mx, int N, int rows) {
+__global__ void row_max(const double* __restrict__ S, double* __restrict__ mx, int N, i64 rs, i64 js) {
     __shared__ double part[256];
     int r = blockIdx.x, t = threadIdx.x;
     double m = -INFINITY;
-    for (int j = t; j < N; j += 256) m = fmax(m, S[(i64)r * N + j]);
+    for (int j = t; j < N; j += 256) m = fmax(m, S[r * rs + j * js]);
     part[t] = m;
     __syncthreads();
     for (int h = 128; h > 0; h >>= 1) {
@@ -52,18 +60,18 @@ __global__ void row_max(const double* __restrict__ S, double* __restrict__ mx, i
     if (t == 0) mx[r] = part[0];
 }
 
-__global__ void exp_scores(double* __restrict__ S, const double* __restrict__ mx, int N, int rows, int shift) {
+__global__ void exp_scores(double* __restrict__ S, const double* __restrict__ mx, int N, int rows, int shift, int by_row) {
     i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (i64)N * rows) return;
-    S[i] = exp(shift ? S[i] - mx[i / N] : S[i]);
+    S[i] = exp(shift ? S[i] - mx[by_row ? i / N : i % rows] : S[i]);
 }
 
-__global__ void row_energy(const double* __restrict__ U, double* __restrict__ E, int rows, int D) {
+__global__ void row_energy(const double* __restrict__ U, double* __restrict__ E, int rows, int D, int rs, int ds) {
     int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
-    const double* u = U + (i64)r * (D + 1);
-    double w = 1.0 / u[D], s = 0;
-    for (int d = 0; d < D; ++d) { double v = u[d] * w; s += v * v; }
+    const double* u = U + (i64)r * rs;
+    double w = 1.0 / u[(i64)D * ds], s = 0;
+    for (int d = 0; d < D; ++d) { double v = u[(i64)d * ds] * w; s += v * v; }
     E[r] = s;
 }
 
@@ -229,7 +237,9 @@ static Buf h_small, h_grid, h_scalar, dP, dP1, dM, dC, dQ, dS, dU, dE, dMx, dNor
 static cudaStream_t s_main, s_up;
 static cublasHandle_t blas;
 static bool ready = false;
-static int ROWS = 1024, g_diff = 0, g_prof = 0, g_pack = 0;
+static double g_link = 0;  // GB/s from the GPU to the CPU
+static int ROWS = 1024, g_diff = 0, g_prof = 0, g_sum = 0, g_group = 1;
+static int g_pack = -1;  // bit 0: pack the upload, bit 1: pack the download, -1: decide from the link speed
 static double g_ms[8];  // copy_in, setup, scores, exp, sum, energy, diffusion, copy_out
 static double g_t0;
 static void mark(int k) {
@@ -249,6 +259,20 @@ static int setup() {
     CU(cudaStreamCreate(&s_up));
     BL(cublasCreate(&blas));
     BL(cublasSetStream(blas, s_main));
+    // Time a 4 MB copy back from the GPU. The two V100 PCIe cards differ by 4x here.
+    void *a = nullptr, *b = nullptr;
+    const size_t len = (size_t)4 << 20;
+    CU(cudaMalloc(&a, len));
+    CU(cudaHostAlloc(&b, len, cudaHostAllocDefault));
+    for (int k = 0; k < 3; ++k) {
+        CU(cudaStreamSynchronize(s_main));
+        double t = omp_get_wtime();
+        CU(cudaMemcpyAsync(b, a, len, cudaMemcpyDeviceToHost, s_main));
+        CU(cudaStreamSynchronize(s_main));
+        g_link = std::max(g_link, len / (omp_get_wtime() - t) / 1e9);
+    }
+    CU(cudaFree(a));
+    CU(cudaFreeHost(b));
     ready = true;
     return 0;
 }
@@ -259,7 +283,8 @@ static int attention(int N, int D) {
         dS.need((size_t)N * std::min(N, ROWS) * 8) || dU.need((size_t)ROWS * (D + 1) * 8) || dMx.need(ROWS * 8) ||
         dNorm.need((size_t)2 * N * 8) || h_scalar.need(4 * 8)) return -1;
     double *P = dP.d(), *Q = dQ.d(), *S = dS.d(), *E = dE.d();
-    add_ones<<<blocks((i64)N * (D + 1), 256), 256, 0, s_main>>>(P, dP1.d(), N, D);
+    if (g_sum) add_ones_t<<<blocks((i64)N * (D + 1), 256), 256, 0, s_main>>>(P, dP1.d(), N, D);
+    else add_ones<<<blocks((i64)N * (D + 1), 256), 256, 0, s_main>>>(P, dP1.d(), N, D);
     // Row-major P is column-major P^T, and the same for M, so this is (P M)^T = M^T P^T.
     BL(cublasDgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, D, N, D, &one, dM.d(), D, P, D, &zero, Q, D));
     // |score| <= |q| |p| / sqrt(D). If that is under 600, exp() is safe without subtracting the max.
@@ -275,14 +300,19 @@ static int attention(int N, int D) {
     int shift = !(sqrt(h_scalar.d()[0]) * sqrt(h_scalar.d()[1]) * scale < 600.0);
     for (int r0 = 0; r0 < N; r0 += ROWS) {
         int b = std::min(ROWS, N - r0);
-        BL(cublasDgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, b, D, &scale, P, D, Q + (i64)r0 * D, D, &zero, S, N));
+        // g_sum == 2 keeps one column per key, the others one column per query.
+        const bool by_row = g_sum != 2;
+        if (by_row) BL(cublasDgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, b, D, &scale, P, D, Q + (i64)r0 * D, D, &zero, S, N));
+        else BL(cublasDgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, b, N, D, &scale, Q + (i64)r0 * D, D, P, D, &zero, S, b));
         mark(2);
-        if (shift) row_max<<<b, 256, 0, s_main>>>(S, dMx.d(), N, b);
-        exp_scores<<<blocks((i64)N * b, 256), 256, 0, s_main>>>(S, dMx.d(), N, b, shift);
+        if (shift) row_max<<<b, 256, 0, s_main>>>(S, dMx.d(), N, by_row ? N : 1, by_row ? 1 : b);
+        exp_scores<<<blocks((i64)N * b, 256), 256, 0, s_main>>>(S, dMx.d(), N, b, shift, by_row);
         mark(3);
-        BL(cublasDgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, D + 1, b, N, &one, dP1.d(), D + 1, S, N, &zero, dU.d(), D + 1));
+        if (g_sum == 0) BL(cublasDgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, D + 1, b, N, &one, dP1.d(), D + 1, S, N, &zero, dU.d(), D + 1));
+        if (g_sum == 1) BL(cublasDgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, b, D + 1, N, &one, S, N, dP1.d(), N, &zero, dU.d(), b));
+        if (g_sum == 2) BL(cublasDgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, b, D + 1, N, &one, S, b, dP1.d(), N, &zero, dU.d(), b));
         mark(4);
-        row_energy<<<blocks(b, 256), 256, 0, s_main>>>(dU.d(), E + r0, b, D);
+        row_energy<<<blocks(b, 256), 256, 0, s_main>>>(dU.d(), E + r0, b, D, g_sum ? 1 : D + 1, g_sum ? b : 1);
         mark(5);
     }
     CU(cudaGetLastError());
@@ -314,8 +344,13 @@ static void diffuse(int& cur, int H, int W, int steps, double dt) {
     if (v == 6) { for (; steps >= 4; steps -= 4) tile<4, 64, 48, 512>(cur, H, W, dt); }
     if (v == 7) { for (; steps >= 3; steps -= 3) tile<3, 64, 48, 256>(cur, H, W, dt); }
     if (v == 8) { for (; steps >= 6; steps -= 6) tile<6, 64, 48, 512>(cur, H, W, dt); }
+    if (v == 9) { for (; steps >= 6; steps -= 6) tile<6, 64, 48, 1024>(cur, H, W, dt); }
+    if (v == 10) { for (; steps >= 8; steps -= 8) tile<8, 64, 48, 1024>(cur, H, W, dt); }
+    if (v == 11) { for (; steps >= 5; steps -= 5) tile<5, 64, 48, 1024>(cur, H, W, dt); }
+    if (v == 12) { for (; steps >= 6; steps -= 6) tile<6, 64, 48, 768>(cur, H, W, dt); }
+    if (v == 13) { for (; steps >= 8; steps -= 8) tile<8, 64, 48, 512>(cur, H, W, dt); }
     if (v >= 2) {
-        for (; steps >= 4; steps -= 4) tile<4, 64, 40, 256>(cur, H, W, dt);
+        for (; steps >= 4; steps -= 4) tile<4, 64, 48, 512>(cur, H, W, dt);
         for (; steps >= 2; steps -= 2) tile<2, 64, 36, 256>(cur, H, W, dt);
         for (; steps; --steps) tile<1, 64, 34, 256>(cur, H, W, dt);
     }
@@ -324,7 +359,10 @@ static void diffuse(int& cur, int H, int W, int steps, double dt) {
     if (steps) pass<1>(cur, H, W, dt);
 }
 
-extern "C" void lf_tune(int diff, int rows, int prof, int packed) { g_diff = diff; ROWS = rows; g_prof = prof; g_pack = packed; }
+extern "C" void lf_tune(int diff, int rows, int prof, int packed, int sum, int group) {
+    g_diff = diff; ROWS = rows; g_prof = prof; g_pack = packed; g_sum = sum; g_group = group;
+}
+extern "C" double lf_link() { return g_link; }
 extern "C" void lf_times(double* out) { for (int i = 0; i < 8; ++i) { out[i] = g_ms[i]; g_ms[i] = 0; } }
 // Send the grid back packed, and let the CPU threads unpack each group as soon as it arrives.
 static int download_packed(const double* g, double* out, i64 n, int threads) {
@@ -383,8 +421,9 @@ extern "C" int lf_solve(const double* P, const double* M, const double* grid, co
     CU(cudaGetDevice(&dev));
     const size_t CH = (size_t)CHN * 8;
     const i64 cells = (i64)H * W;
-    const bool packed = g_pack && cells >= 65536;
-    if (packed) {
+    const int mode = cells < 65536 ? 0 : g_pack >= 0 ? g_pack : g_link < 8.0 ? 3 : 1;
+    const bool packed = mode & 1;
+    if (mode) {
         size_t nc = (size_t)((cells + CHN - 1) / CHN) * sizeof(int);
         if (h_pack.need(cells * 4) || dPack.need(cells * 4) || h_raw.need(nc) || dRaw.need(nc)) return -1;
     }
@@ -404,23 +443,28 @@ extern "C" int lf_solve(const double* P, const double* M, const double* grid, co
             bad |= cudaSetDevice(dev) != cudaSuccess;
         }
         for (;;) {
-            int c;
+            int g;
 #pragma omp atomic capture
-            c = next++;
-            if (c >= chunks) break;
-            size_t off = (size_t)c * CH, len = std::min(CH, bG - off);
-            if (packed) {
-                i64 a = (i64)c * CHN;
-                int n = (int)(len / 8), *q = (int*)h_pack.p + a;
-                bool fits = pack_host(grid + a, q, n);
-                ((int*)h_raw.p)[c] = !fits;
-                if (fits) {
-                    bad |= cudaMemcpyAsync((int*)dPack.p + a, q, n * sizeof(int), cudaMemcpyHostToDevice, s_up) != cudaSuccess;
-                    continue;
-                }
+            g = next++;
+            int c0 = g * g_group, c1 = std::min(chunks, c0 + g_group);
+            if (c0 >= chunks) break;
+            size_t off = (size_t)c0 * CH, len = std::min((size_t)c1 * CH, bG) - off;
+            if (!packed) {
+                memcpy((char*)h_grid.p + off, (const char*)grid + off, len);
+                bad |= cudaMemcpyAsync((char*)dG[0].p + off, (char*)h_grid.p + off, len, cudaMemcpyHostToDevice, s_up) != cudaSuccess;
+                continue;
             }
-            memcpy((char*)h_grid.p + off, (const char*)grid + off, len);
-            bad |= cudaMemcpyAsync((char*)dG[0].p + off, (char*)h_grid.p + off, len, cudaMemcpyHostToDevice, s_up) != cudaSuccess;
+            int* raw = (int*)h_raw.p;
+            int fit = 0;
+            for (int c = c0; c < c1; ++c) {
+                i64 a = (i64)c * CHN;
+                int n = (int)std::min((i64)CHN, cells - a);
+                raw[c] = !pack_host(grid + a, (int*)h_pack.p + a, n);
+                if (!raw[c]) { ++fit; continue; }
+                memcpy(h_grid.d() + a, grid + a, n * 8);
+                bad |= cudaMemcpyAsync(dG[0].d() + a, h_grid.d() + a, n * 8, cudaMemcpyHostToDevice, s_up) != cudaSuccess;
+            }
+            if (fit) bad |= cudaMemcpyAsync((char*)dPack.p + off / 2, (char*)h_pack.p + off / 2, len / 2, cudaMemcpyHostToDevice, s_up) != cudaSuccess;
         }
     }
     if (bad) { if (!g_err[0]) snprintf(g_err, sizeof g_err, "upload failed"); cudaDeviceSynchronize(); return -1; }
@@ -441,7 +485,7 @@ extern "C" int lf_solve(const double* P, const double* M, const double* grid, co
     diffuse(cur, H, W, steps, dt);
     mark(6);
     CU(cudaGetLastError());
-    if (packed) { if (download_packed(dG[cur].d(), out_grid, cells, threads)) return -1; }
+    if (mode & 2) { if (download_packed(dG[cur].d(), out_grid, cells, threads)) return -1; }
     else CU(cudaMemcpyAsync(out_grid, dG[cur].p, bG, cudaMemcpyDeviceToHost, s_main));
     CU(cudaStreamSynchronize(s_main));
     mark(7);

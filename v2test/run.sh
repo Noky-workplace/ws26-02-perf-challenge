@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH -p gpu -c 4 --mem=8G --gpus-per-node=v100_pcie:1 -t 15 -o v2-%j.out
+#SBATCH -p gpu -c 4 --mem=8G --gpus-per-node=v100_pcie:1 -t 5 -o v2-%j.out
 [ -f /shared/modules/init.sh ] && source /shared/modules/init.sh
 [ "$(nvidia-smi -L | wc -l)" = 1 ] && export CUDA_VISIBLE_DEVICES=0
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 LF=/tmp/lf_$SLURM_JOB_ID
@@ -13,5 +13,5 @@ python3 v2test/sweep.py $S/solution.py 2>&1 | tail -40
 export LF_CFG=$(cat best.txt)
 python3 eval.py --solution $S/solution.py --suite public --trials 5 --skip-build 2>&1 | grep -E 'PASS|FAIL|SCORE|Trial'
 python3 v2test/fuzz.py make
-mkdir -p t/new; cp $S/*.* t/new/; timeout 250 python3 v2test/fuzz.py new 2>&1 | tail -5
+mkdir -p t/new; cp $S/*.* t/new/; timeout 120 python3 v2test/fuzz.py new 2>&1 | tail -5
 echo FINISHED
